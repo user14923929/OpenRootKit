@@ -1,0 +1,103 @@
+name: Build
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  release:
+    types: [created]
+
+jobs:
+  build:
+    name: Build (${{ matrix.abi }})
+    runs-on: ubuntu-22.04
+
+    strategy:
+      fail-fast: false   # all ABIs build independently — full logs for each
+      matrix:
+        abi: [arm64-v8a, armeabi-v7a, x86_64]
+
+    env:
+      NDK_VERSION: "26.3.11579264"
+      ANDROID_API: "26"
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up JDK
+        uses: actions/setup-java@v4
+        with:
+          java-version: "17"
+          distribution: temurin
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK ${{ env.NDK_VERSION }}
+        run: |
+          echo "y" | sdkmanager "ndk;${{ env.NDK_VERSION }}"
+          echo "NDK_HOME=$ANDROID_SDK_ROOT/ndk/${{ env.NDK_VERSION }}" >> $GITHUB_ENV
+
+      - name: Verify NDK
+        run: |
+          echo "NDK_HOME=$NDK_HOME"
+          ls "$NDK_HOME/build/cmake/android.toolchain.cmake"
+
+      - name: Configure CMake
+        run: |
+          cmake \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_HOME/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=${{ matrix.abi }} \
+            -DANDROID_PLATFORM=android-${{ env.ANDROID_API }} \
+            -DANDROID_STL=none \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_VERBOSE_MAKEFILE=ON \
+            -B build/${{ matrix.abi }}
+
+      - name: Build
+        run: cmake --build build/${{ matrix.abi }} --parallel $(nproc)
+
+      - name: List output binaries
+        run: |
+          echo "=== Built binaries ==="
+          find build/${{ matrix.abi }} -maxdepth 1 -type f -executable | sort
+          file build/${{ matrix.abi }}/rootd || true
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: openrootkit-${{ matrix.abi }}
+          path: |
+            build/${{ matrix.abi }}/init_patch
+            build/${{ matrix.abi }}/rootd
+            build/${{ matrix.abi }}/su
+            build/${{ matrix.abi }}/sudo
+
+  release:
+    name: Release
+    needs: build
+    runs-on: ubuntu-22.04
+    if: github.event_name == 'release'
+
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts/
+
+      - name: Package release ZIPs
+        run: |
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            dir="artifacts/openrootkit-$abi"
+            if [ -d "$dir" ]; then
+              zip -j "openrootkit-$abi.zip" "$dir"/*
+              echo "Packaged: openrootkit-$abi.zip"
+            fi
+          done
+
+      - name: Upload to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: openrootkit-*.zip
